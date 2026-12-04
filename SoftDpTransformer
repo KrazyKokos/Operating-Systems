@@ -1,0 +1,1576 @@
+namespace SoftDpTransformer;
+
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Text;
+
+public sealed class Tensor
+{
+    public readonly float[] Data;
+    public readonly int Rows;
+    public readonly int Cols;
+    public readonly float[] Grad;
+    public readonly bool RequiresGrad;
+    public Operation? Creator;
+
+    public Tensor(int rows, int cols, bool requiresGrad = false)
+    {
+        Rows = rows;
+        Cols = cols;
+        Data = new float[rows * cols];
+        Grad = new float[rows * cols];
+        RequiresGrad = requiresGrad;
+    }
+
+    public Tensor(int rows, int cols, float[] values, bool requiresGrad = false)
+    {
+        Rows = rows;
+        Cols = cols;
+        Data = values;
+        Grad = new float[rows * cols];
+        RequiresGrad = requiresGrad;
+    }
+
+    public float this[int r, int c]
+    {
+        get => Data[r * Cols + c];
+        set => Data[r * Cols + c] = value;
+    }
+
+    public float this[int index]
+    {
+        get => Data[index];
+        set => Data[index] = value;
+    }
+
+    public void AccumulateGradient(float[] incoming)
+    {
+        for (int i = 0; i < incoming.Length; i++)
+            Grad[i] += incoming[i];
+    }
+
+    public void ZeroGradient()
+    {
+        Array.Clear(Grad, 0, Grad.Length);
+    }
+}
+
+public abstract class Operation
+{
+    public readonly Tensor[] Inputs;
+    public readonly Tensor Output;
+
+    protected Operation(Tensor output, params Tensor[] inputs)
+    {
+        Output = output;
+        Inputs = inputs;
+        output.Creator = this;
+    }
+
+    public abstract void Backward();
+}
+
+public sealed class AddOperation : Operation
+{
+    public AddOperation(Tensor a, Tensor b) : base(new Tensor(a.Rows, a.Cols), a, b)
+    {
+        for (int i = 0; i < Output.Data.Length; i++)
+            Output.Data[i] = a.Data[i] + b.Data[i];
+    }
+
+    public override void Backward()
+    {
+        Inputs[0].AccumulateGradient(Output.Grad);
+        Inputs[1].AccumulateGradient(Output.Grad);
+    }
+}
+
+public sealed class SubtractOperation : Operation
+{
+    public SubtractOperation(Tensor a, Tensor b) : base(new Tensor(a.Rows, a.Cols), a, b)
+    {
+        for (int i = 0; i < Output.Data.Length; i++)
+            Output.Data[i] = a.Data[i] - b.Data[i];
+    }
+
+    public override void Backward()
+    {
+        Inputs[0].AccumulateGradient(Output.Grad);
+        var neg = new float[Output.Grad.Length];
+        for (int i = 0; i < neg.Length; i++) neg[i] = -Output.Grad[i];
+        Inputs[1].AccumulateGradient(neg);
+    }
+}
+
+public sealed class SquareOperation : Operation
+{
+    public SquareOperation(Tensor a) : base(new Tensor(a.Rows, a.Cols), a)
+    {
+        for (int i = 0; i < Output.Data.Length; i++)
+            Output.Data[i] = a.Data[i] * a.Data[i];
+    }
+
+    public override void Backward()
+    {
+        var src = Inputs[0];
+        var grad = new float[src.Data.Length];
+        for (int i = 0; i < grad.Length; i++)
+            grad[i] = 2f * src.Data[i] * Output.Grad[i];
+        src.AccumulateGradient(grad);
+    }
+}
+
+public sealed class MeanOperation : Operation
+{
+    public MeanOperation(Tensor a) : base(new Tensor(1, 1), a)
+    {
+        float sum = 0f;
+        for (int i = 0; i < a.Data.Length; i++) sum += a.Data[i];
+        Output.Data[0] = sum / a.Data.Length;
+    }
+
+    public override void Backward()
+    {
+        var src = Inputs[0];
+        float scale = Output.Grad[0] / src.Data.Length;
+        var grad = new float[src.Data.Length];
+        for (int i = 0; i < grad.Length; i++) grad[i] = scale;
+        src.AccumulateGradient(grad);
+    }
+}
+
+public sealed class SumOperation : Operation
+{
+    public SumOperation(Tensor a) : base(new Tensor(1, 1), a)
+    {
+        float sum = 0f;
+        for (int i = 0; i < a.Data.Length; i++) sum += a.Data[i];
+        Output.Data[0] = sum;
+    }
+
+    public override void Backward()
+    {
+        var src = Inputs[0];
+        var grad = new float[src.Data.Length];
+        for (int i = 0; i < grad.Length; i++) grad[i] = Output.Grad[0];
+        src.AccumulateGradient(grad);
+    }
+}
+
+public sealed class ScaleOperation : Operation
+{
+    private readonly float _factor;
+
+    public ScaleOperation(Tensor a, float factor) : base(new Tensor(a.Rows, a.Cols), a)
+    {
+        _factor = factor;
+        for (int i = 0; i < Output.Data.Length; i++)
+            Output.Data[i] = a.Data[i] * factor;
+    }
+
+    public override void Backward()
+    {
+        var grad = new float[Output.Grad.Length];
+        for (int i = 0; i < grad.Length; i++) grad[i] = _factor * Output.Grad[i];
+        Inputs[0].AccumulateGradient(grad);
+    }
+}
+
+public sealed class MatMulOperation : Operation
+{
+    public MatMulOperation(Tensor a, Tensor b)
+        : base(new Tensor(a.Rows, b.Cols), a, b)
+    {
+        if (a.Cols != b.Rows)
+            throw new ArgumentException($"MatMul размерности {a.Rows}x{a.Cols} и {b.Rows}x{b.Cols} несовместимы");
+
+        for (int i = 0; i < a.Rows; i++)
+            for (int j = 0; j < b.Cols; j++)
+            {
+                float sum = 0f;
+                for (int k = 0; k < a.Cols; k++)
+                    sum += a[i, k] * b[k, j];
+                Output[i, j] = sum;
+            }
+    }
+
+    public override void Backward()
+    {
+        var a = Inputs[0];
+        var b = Inputs[1];
+        var dC = Output.Grad;
+
+        var dA = new float[a.Data.Length];
+        for (int i = 0; i < a.Rows; i++)
+            for (int k = 0; k < a.Cols; k++)
+            {
+                float acc = 0f;
+                for (int j = 0; j < b.Cols; j++)
+                    acc += dC[i * b.Cols + j] * b[k * b.Cols + j];
+                dA[i * a.Cols + k] = acc;
+            }
+
+        var dB = new float[b.Data.Length];
+        for (int k = 0; k < b.Rows; k++)
+            for (int j = 0; j < b.Cols; j++)
+            {
+                float acc = 0f;
+                for (int i = 0; i < a.Rows; i++)
+                    acc += a[i * a.Cols + k] * dC[i * b.Cols + j];
+                dB[k * b.Cols + j] = acc;
+            }
+
+        a.AccumulateGradient(dA);
+        b.AccumulateGradient(dB);
+    }
+}
+
+public sealed class TransposeOperation : Operation
+{
+    public TransposeOperation(Tensor a) : base(new Tensor(a.Cols, a.Rows), a)
+    {
+        for (int i = 0; i < a.Rows; i++)
+            for (int j = 0; j < a.Cols; j++)
+                Output[j, i] = a[i, j];
+    }
+
+    public override void Backward()
+    {
+        var src = Inputs[0];
+        var grad = new float[src.Data.Length];
+        for (int i = 0; i < src.Rows; i++)
+            for (int j = 0; j < src.Cols; j++)
+                grad[i * src.Cols + j] = Output.Grad[j * src.Rows + i];
+        src.AccumulateGradient(grad);
+    }
+}
+
+public sealed class ReluOperation : Operation
+{
+    public ReluOperation(Tensor a) : base(new Tensor(a.Rows, a.Cols), a)
+    {
+        for (int i = 0; i < Output.Data.Length; i++)
+            Output.Data[i] = MathF.Max(0f, a.Data[i]);
+    }
+
+    public override void Backward()
+    {
+        var src = Inputs[0];
+        var grad = new float[src.Data.Length];
+        for (int i = 0; i < grad.Length; i++)
+            grad[i] = src.Data[i] > 0f ? Output.Grad[i] : 0f;
+        src.AccumulateGradient(grad);
+    }
+}
+
+public sealed class SoftmaxRowsOperation : Operation
+{
+    public SoftmaxRowsOperation(Tensor a) : base(new Tensor(a.Rows, a.Cols), a)
+    {
+        for (int i = 0; i < a.Rows; i++)
+        {
+            float max = float.NegativeInfinity;
+            for (int j = 0; j < a.Cols; j++)
+                max = MathF.Max(max, a[i, j]);
+
+            float sum = 0f;
+            for (int j = 0; j < a.Cols; j++)
+                sum += MathF.Exp(a[i, j] - max);
+
+            for (int j = 0; j < a.Cols; j++)
+                Output[i, j] = MathF.Exp(a[i, j] - max) / sum;
+        }
+    }
+
+    public override void Backward()
+    {
+        var src = Inputs[0];
+        int n = src.Cols;
+        var grad = new float[src.Data.Length];
+
+        for (int i = 0; i < src.Rows; i++)
+        {
+            float sum = 0f;
+            for (int j = 0; j < n; j++)
+                sum += Output.Grad[i * n + j] * Output.Data[i * n + j];
+
+            for (int j = 0; j < n; j++)
+            {
+                float y = Output.Data[i * n + j];
+                grad[i * n + j] = y * (Output.Grad[i * n + j] - sum);
+            }
+        }
+
+        src.AccumulateGradient(grad);
+    }
+}
+
+public sealed class LogSumExpRowsOperation : Operation
+{
+    private readonly float _tau;
+
+    public LogSumExpRowsOperation(Tensor a, float tau) : base(new Tensor(a.Rows, 1), a)
+    {
+        _tau = tau;
+        for (int i = 0; i < a.Rows; i++)
+        {
+            float max = float.NegativeInfinity;
+            for (int j = 0; j < a.Cols; j++)
+                max = MathF.Max(max, a[i, j] / tau);
+
+            float sum = 0f;
+            for (int j = 0; j < a.Cols; j++)
+                sum += MathF.Exp(a[i, j] / tau - max);
+
+            Output[i, 0] = (max + MathF.Log(sum)) * tau;
+        }
+    }
+
+    public override void Backward()
+    {
+        var src = Inputs[0];
+        int n = src.Cols;
+        var grad = new float[src.Data.Length];
+
+        for (int i = 0; i < src.Rows; i++)
+        {
+            float max = float.NegativeInfinity;
+            for (int j = 0; j < n; j++)
+                max = MathF.Max(max, src[i, j] / _tau);
+
+            float sum = 0f;
+            for (int j = 0; j < n; j++)
+                sum += MathF.Exp(src[i, j] / _tau - max);
+
+            for (int j = 0; j < n; j++)
+            {
+                float softmax = MathF.Exp(src[i, j] / _tau - max) / sum;
+                grad[i * n + j] = softmax * Output.Grad[i];
+            }
+        }
+
+        src.AccumulateGradient(grad);
+    }
+}
+
+public sealed class AddMatrixVectorBroadcastOperation : Operation
+{
+    public AddMatrixVectorBroadcastOperation(Tensor matrix, Tensor rowVector)
+        : base(new Tensor(matrix.Rows, matrix.Cols), matrix, rowVector)
+    {
+        if (rowVector.Rows != 1 || rowVector.Cols != matrix.Cols)
+            throw new ArgumentException($"Вектор должен иметь форму 1x{matrix.Cols}, получено {rowVector.Rows}x{rowVector.Cols}");
+
+        for (int i = 0; i < matrix.Rows; i++)
+            for (int j = 0; j < matrix.Cols; j++)
+                Output[i, j] = matrix[i, j] + rowVector[0, j];
+    }
+
+    public override void Backward()
+    {
+        var matrix = Inputs[0];
+        var vector = Inputs[1];
+        var grad = new float[matrix.Data.Length];
+        for (int i = 0; i < grad.Length; i++) grad[i] = Output.Grad[i];
+        matrix.AccumulateGradient(grad);
+
+        var vecGrad = new float[vector.Data.Length];
+        for (int c = 0; c < vector.Cols; c++)
+        {
+            float acc = 0f;
+            for (int r = 0; r < matrix.Rows; r++)
+                acc += Output.Grad[r * matrix.Cols + c];
+            vecGrad[c] = acc;
+        }
+        vector.AccumulateGradient(vecGrad);
+    }
+}
+
+public sealed class ConcatColumnsOperation : Operation
+{
+    private readonly int _leftCols;
+
+    public ConcatColumnsOperation(Tensor a, Tensor b)
+        : base(new Tensor(a.Rows, a.Cols + b.Cols), a, b)
+    {
+        if (a.Rows != b.Rows)
+            throw new ArgumentException("ConcatColumns требует одинакового числа строк");
+        _leftCols = a.Cols;
+
+        for (int r = 0; r < a.Rows; r++)
+        {
+            for (int c = 0; c < a.Cols; c++)
+                Output[r, c] = a[r, c];
+            for (int c = 0; c < b.Cols; c++)
+                Output[r, _leftCols + c] = b[r, c];
+        }
+    }
+
+    public override void Backward()
+    {
+        var a = Inputs[0];
+        var b = Inputs[1];
+        var dA = new float[a.Data.Length];
+        var dB = new float[b.Data.Length];
+
+        for (int r = 0; r < a.Rows; r++)
+        {
+            for (int c = 0; c < _leftCols; c++)
+                dA[r * _leftCols + c] = Output.Grad[r * Output.Cols + c];
+            for (int c = 0; c < b.Cols; c++)
+                dB[r * b.Cols + c] = Output.Grad[r * Output.Cols + _leftCols + c];
+        }
+
+        a.AccumulateGradient(dA);
+        b.AccumulateGradient(dB);
+    }
+}
+
+public sealed class LayerNormRowsOperation : Operation
+{
+    private const float Epsilon = 1e-5f;
+
+    public LayerNormRowsOperation(Tensor a) : base(new Tensor(a.Rows, a.Cols), a)
+    {
+        for (int i = 0; i < a.Rows; i++)
+        {
+            float mu = 0f;
+            for (int j = 0; j < a.Cols; j++) mu += a[i, j];
+            mu /= a.Cols;
+
+            float var = 0f;
+            for (int j = 0; j < a.Cols; j++)
+            {
+                float d = a[i, j] - mu;
+                var += d * d;
+            }
+            var /= a.Cols;
+
+            float invStd = 1f / MathF.Sqrt(var + Epsilon);
+            for (int j = 0; j < a.Cols; j++)
+                Output[i, j] = (a[i, j] - mu) * invStd;
+        }
+    }
+
+    public override void Backward()
+    {
+        var src = Inputs[0];
+        int n = src.Cols;
+        var grad = new float[src.Data.Length];
+
+        for (int i = 0; i < src.Rows; i++)
+        {
+            float mu = 0f;
+            for (int j = 0; j < n; j++) mu += src[i, j];
+            mu /= n;
+
+            float var = 0f;
+            for (int j = 0; j < n; j++)
+            {
+                float d = src[i, j] - mu;
+                var += d * d;
+            }
+            var /= n;
+
+            float invStd = 1f / MathF.Sqrt(var + Epsilon);
+
+            float dvar = 0f;
+            float dmu = 0f;
+            for (int j = 0; j < n; j++)
+            {
+                float d = src[i, j] - mu;
+                dvar += Output.Grad[i * n + j] * d * (-0.5f) * invStd * invStd * invStd;
+                dmu += Output.Grad[i * n + j] * (-invStd);
+            }
+
+            for (int j = 0; j < n; j++)
+            {
+                float d = src[i, j] - mu;
+                grad[i * n + j] = Output.Grad[i * n + j] * invStd + dvar * 2f * d / n + dmu / n;
+            }
+        }
+
+        src.AccumulateGradient(grad);
+    }
+}
+
+public static class Autograd
+{
+    public static Tensor Add(Tensor a, Tensor b) => new AddOperation(a, b).Output;
+    public static Tensor Subtract(Tensor a, Tensor b) => new SubtractOperation(a, b).Output;
+    public static Tensor Square(Tensor a) => new SquareOperation(a).Output;
+    public static Tensor Mean(Tensor a) => new MeanOperation(a).Output;
+    public static Tensor Sum(Tensor a) => new SumOperation(a).Output;
+    public static Tensor Scale(Tensor a, float f) => new ScaleOperation(a, f).Output;
+    public static Tensor MatMul(Tensor a, Tensor b) => new MatMulOperation(a, b).Output;
+    public static Tensor Transpose(Tensor a) => new TransposeOperation(a).Output;
+    public static Tensor Relu(Tensor a) => new ReluOperation(a).Output;
+    public static Tensor SoftmaxRows(Tensor a) => new SoftmaxRowsOperation(a).Output;
+    public static Tensor LogSumExpRows(Tensor a, float tau) => new LogSumExpRowsOperation(a, tau).Output;
+    public static Tensor AddBroadcast(Tensor m, Tensor v) => new AddMatrixVectorBroadcastOperation(m, v).Output;
+    public static Tensor ConcatColumns(Tensor a, Tensor b) => new ConcatColumnsOperation(a, b).Output;
+    public static Tensor LayerNormRows(Tensor a) => new LayerNormRowsOperation(a).Output;
+
+    public static void Backward(Tensor loss)
+    {
+        var visited = new HashSet<Tensor>();
+        var order = new List<Tensor>();
+
+        void Build(Tensor t)
+        {
+            if (!visited.Add(t)) return;
+            if (t.Creator != null)
+                foreach (var input in t.Creator.Inputs)
+                    Build(input);
+            order.Add(t);
+        }
+
+        Build(loss);
+
+        foreach (var t in order)
+            t.ZeroGradient();
+
+        loss.Grad[0] = 1f;
+
+        for (int i = order.Count - 1; i >= 0; i--)
+            order[i].Creator?.Backward();
+    }
+}
+
+public sealed class SoftHopfieldAttentionBlock
+{
+    public readonly int TokenDimension;
+    public readonly int HeadDimension;
+    public readonly int HeadCount;
+    public readonly List<Tensor> Parameters = new();
+
+    private readonly Tensor[,] _queries;
+    private readonly Tensor[,] _keys;
+    private readonly Tensor[,] _values;
+    private readonly Tensor[] _outputProjection;
+
+    public SoftHopfieldAttentionBlock(int tokenDimension, int headDimension, int headCount, Random rng)
+    {
+        TokenDimension = tokenDimension;
+        HeadDimension = headDimension;
+        HeadCount = headCount;
+
+        _queries = new Tensor[headCount, 2];
+        _keys = new Tensor[headCount, 2];
+        _values = new Tensor[headCount, 2];
+        _outputProjection = new Tensor[2];
+
+        for (int h = 0; h < headCount; h++)
+        {
+            _queries[h, 0] = RandomMatrix(tokenDimension, headDimension, rng);
+            _queries[h, 1] = RandomMatrix(1, headDimension, rng);
+            _keys[h, 0] = RandomMatrix(tokenDimension, headDimension, rng);
+            _keys[h, 1] = RandomMatrix(1, headDimension, rng);
+            _values[h, 0] = RandomMatrix(tokenDimension, headDimension, rng);
+            _values[h, 1] = RandomMatrix(1, headDimension, rng);
+        }
+
+        _outputProjection[0] = RandomMatrix(headDimension, tokenDimension, rng);
+        _outputProjection[1] = RandomMatrix(1, tokenDimension, rng);
+
+        foreach (var p in CollectParameters())
+            Parameters.Add(p);
+    }
+
+    public IEnumerable<Tensor> CollectParameters()
+    {
+        for (int h = 0; h < HeadCount; h++)
+        {
+            yield return _queries[h, 0];
+            yield return _queries[h, 1];
+            yield return _keys[h, 0];
+            yield return _keys[h, 1];
+            yield return _values[h, 0];
+            yield return _values[h, 1];
+        }
+        yield return _outputProjection[0];
+        yield return _outputProjection[1];
+    }
+
+    public Tensor Apply(Tensor tokens)
+    {
+        Tensor? accumulated = null;
+
+        for (int h = 0; h < HeadCount; h++)
+        {
+            var q = Autograd.AddBroadcast(Autograd.MatMul(tokens, _queries[h, 0]), _queries[h, 1]);
+            var k = Autograd.AddBroadcast(Autograd.MatMul(tokens, _keys[h, 0]), _keys[h, 1]);
+            var v = Autograd.AddBroadcast(Autograd.MatMul(tokens, _values[h, 0]), _values[h, 1]);
+
+            var scores = Autograd.Scale(
+                Autograd.MatMul(q, Autograd.Transpose(k)),
+                1f / MathF.Sqrt(HeadDimension));
+
+            var attention = Autograd.SoftmaxRows(scores);
+            var headOutput = Autograd.MatMul(attention, v);
+
+            accumulated = accumulated is null
+                ? headOutput
+                : Autograd.Add(accumulated, headOutput);
+        }
+
+        return Autograd.AddBroadcast(
+            Autograd.MatMul(accumulated!, _outputProjection[0]),
+            _outputProjection[1]);
+    }
+
+    private static Tensor RandomMatrix(int rows, int cols, Random rng)
+    {
+        var data = new float[rows * cols];
+        float limit = MathF.Sqrt(6f / (rows + cols));
+        for (int i = 0; i < data.Length; i++)
+            data[i] = (float)(rng.NextDouble() * 2 - 1) * limit;
+        return new Tensor(rows, cols, data, true);
+    }
+}
+
+public sealed class FeedForwardBlock
+{
+    public readonly List<Tensor> Parameters = new();
+
+    private readonly Tensor _weight1;
+    private readonly Tensor _bias1;
+    private readonly Tensor _weight2;
+    private readonly Tensor _bias2;
+
+    public FeedForwardBlock(int tokenDimension, int hiddenDimension, Random rng)
+    {
+        _weight1 = RandomMatrix(tokenDimension, hiddenDimension, rng);
+        _bias1 = RandomMatrix(1, hiddenDimension, rng);
+        _weight2 = RandomMatrix(hiddenDimension, tokenDimension, rng);
+        _bias2 = RandomMatrix(1, tokenDimension, rng);
+        Parameters.Add(_weight1);
+        Parameters.Add(_bias1);
+        Parameters.Add(_weight2);
+        Parameters.Add(_bias2);
+    }
+
+    public Tensor Apply(Tensor tokens)
+    {
+        var hidden = Autograd.Relu(Autograd.AddBroadcast(Autograd.MatMul(tokens, _weight1), _bias1));
+        return Autograd.AddBroadcast(Autograd.MatMul(hidden, _weight2), _bias2);
+    }
+
+    private static Tensor RandomMatrix(int rows, int cols, Random rng)
+    {
+        var data = new float[rows * cols];
+        float limit = MathF.Sqrt(6f / (rows + cols));
+        for (int i = 0; i < data.Length; i++)
+            data[i] = (float)(rng.NextDouble() * 2 - 1) * limit;
+        return new Tensor(rows, cols, data, true);
+    }
+}
+
+public sealed class TransformerDpBlock
+{
+    public readonly SoftHopfieldAttentionBlock Attention;
+    public readonly FeedForwardBlock FeedForward;
+    public readonly List<Tensor> Parameters;
+
+    public TransformerDpBlock(int tokenDimension, int headDimension, int headCount, int hiddenDimension, Random rng)
+    {
+        Attention = new SoftHopfieldAttentionBlock(tokenDimension, headDimension, headCount, rng);
+        FeedForward = new FeedForwardBlock(tokenDimension, hiddenDimension, rng);
+        Parameters = new List<Tensor>(Attention.Parameters);
+        Parameters.AddRange(FeedForward.Parameters);
+    }
+
+    public Tensor Apply(Tensor tokens)
+    {
+        var normalized = Autograd.LayerNormRows(tokens);
+        var attended = Attention.Apply(normalized);
+        var residual = Autograd.Add(attended, tokens);
+
+        var normalized2 = Autograd.LayerNormRows(residual);
+        var transformed = FeedForward.Apply(normalized2);
+        return Autograd.Add(transformed, residual);
+    }
+}
+
+public sealed class BellmanOperatorApproximator
+{
+    public readonly int StateCount;
+    public readonly int ActionCount;
+    public readonly int TokenDimension;
+    public readonly List<TransformerDpBlock> Blocks = new();
+    public readonly List<Tensor> AllParameters = new();
+
+    private readonly Tensor _outputProjection;
+
+    public BellmanOperatorApproximator(int stateCount, int actionCount, int blockCount, int headDimension, int headCount, int hiddenDimension, Random rng)
+    {
+        StateCount = stateCount;
+        ActionCount = actionCount;
+        TokenDimension = actionCount * stateCount + 1;
+
+        for (int i = 0; i < blockCount; i++)
+        {
+            var block = new TransformerDpBlock(TokenDimension, headDimension, headCount, hiddenDimension, rng);
+            Blocks.Add(block);
+            AllParameters.AddRange(block.Parameters);
+        }
+
+        var data = new float[TokenDimension];
+        float limit = MathF.Sqrt(6f / (TokenDimension + 1));
+        for (int i = 0; i < data.Length; i++)
+            data[i] = (float)(rng.NextDouble() * 2 - 1) * limit;
+        _outputProjection = new Tensor(TokenDimension, 1, data, true);
+        AllParameters.Add(_outputProjection);
+    }
+
+    public Tensor ApplySingleStep(Tensor transitionCosts, Tensor nextStateValues)
+    {
+        var tokens = Autograd.ConcatColumns(transitionCosts, nextStateValues);
+        foreach (var block in Blocks)
+            tokens = block.Apply(tokens);
+        return Autograd.MatMul(tokens, _outputProjection);
+    }
+
+    public Tensor Rollout(Tensor transitionCosts, Tensor terminalValues, int horizon)
+    {
+        var current = terminalValues;
+        for (int t = 0; t < horizon; t++)
+            current = ApplySingleStep(transitionCosts, current);
+        return current;
+    }
+}
+
+public sealed class MinimaxProblem
+{
+    public readonly int StateCount;
+    public readonly int ActionCount;
+    public readonly float[,,] TransitionCosts;
+    public readonly float[] TerminalCosts;
+
+    public MinimaxProblem(int stateCount, int actionCount, float[,,] transitionCosts, float[] terminalCosts)
+    {
+        StateCount = stateCount;
+        ActionCount = actionCount;
+        TransitionCosts = transitionCosts;
+        TerminalCosts = terminalCosts;
+    }
+}
+
+public sealed class LogSumExpRegularizer
+{
+    public static float Evaluate(float[] values, float tau)
+    {
+        float max = values.Max();
+        float sum = 0f;
+        for (int i = 0; i < values.Length; i++)
+            sum += MathF.Exp((values[i] - max) / tau);
+        return max + tau * MathF.Log(sum);
+    }
+}
+
+public sealed class SoftBellmanBackup
+{
+    private readonly float _tau;
+
+    public SoftBellmanBackup(float tau)
+    {
+        if (tau <= 0f)
+            throw new ArgumentException("Температура регуляризации обязана быть положительной", nameof(tau));
+        _tau = tau;
+    }
+
+    public float[] Compute(MinimaxProblem problem, float[] nextValues)
+    {
+        var values = new float[problem.StateCount];
+        for (int s = 0; s < problem.StateCount; s++)
+        {
+            float best = float.PositiveInfinity;
+            for (int a = 0; a < problem.ActionCount; a++)
+            {
+                var args = new float[problem.StateCount];
+                for (int sn = 0; sn < problem.StateCount; sn++)
+                    args[sn] = problem.TransitionCosts[s, a, sn] + nextValues[sn];
+                best = MathF.Min(best, LogSumExpRegularizer.Evaluate(args, _tau));
+            }
+            values[s] = best;
+        }
+        return values;
+    }
+
+    public float[] Rollout(MinimaxProblem problem, int horizon)
+    {
+        var current = (float[])problem.TerminalCosts.Clone();
+        for (int t = 0; t < horizon; t++)
+            current = Compute(problem, current);
+        return current;
+    }
+}
+
+public sealed class ClassicBellmanBackup
+{
+    public float[] Compute(MinimaxProblem problem, float[] nextValues)
+    {
+        var values = new float[problem.StateCount];
+        for (int s = 0; s < problem.StateCount; s++)
+        {
+            float best = float.PositiveInfinity;
+            for (int a = 0; a < problem.ActionCount; a++)
+            {
+                float worst = float.NegativeInfinity;
+                for (int sn = 0; sn < problem.StateCount; sn++)
+                    worst = MathF.Max(worst, problem.TransitionCosts[s, a, sn] + nextValues[sn]);
+                best = MathF.Min(best, worst);
+            }
+            values[s] = best;
+        }
+        return values;
+    }
+
+    public float[] Rollout(MinimaxProblem problem, int horizon)
+    {
+        var current = (float[])problem.TerminalCosts.Clone();
+        for (int t = 0; t < horizon; t++)
+            current = Compute(problem, current);
+        return current;
+    }
+}
+
+public sealed class AcademicRiskProblemFactory
+{
+    public MinimaxProblem Generate(int stateCount, int actionCount, Random rng)
+    {
+        var costs = new float[stateCount, actionCount, stateCount];
+        for (int s = 0; s < stateCount; s++)
+            for (int a = 0; a < actionCount; a++)
+                for (int sn = 0; sn < stateCount; sn++)
+                    costs[s, a, sn] = (float)rng.NextDouble() * 0.6f + 0.05f;
+
+        var terminal = new float[stateCount];
+        for (int s = 0; s < stateCount; s++)
+            terminal[s] = (float)s / stateCount;
+
+        return new MinimaxProblem(stateCount, actionCount, costs, terminal);
+    }
+}
+
+public sealed class AdamOptimizer
+{
+    private readonly List<Tensor> _parameters;
+    private readonly List<float[]> _momentum;
+    private readonly List<float[]> _variance;
+    private readonly float _beta1;
+    private readonly float _beta2;
+    private readonly float _epsilon;
+    private readonly float _clipNorm;
+    private float _learningRate;
+    private int _step;
+
+    public float LastGradientNorm { get; private set; }
+    public float LearningRate => _learningRate;
+
+    public AdamOptimizer(List<Tensor> parameters, float learningRate, float clipNorm = 1f, float beta1 = 0.9f, float beta2 = 0.999f, float epsilon = 1e-8f)
+    {
+        _parameters = parameters;
+        _learningRate = learningRate;
+        _clipNorm = clipNorm;
+        _beta1 = beta1;
+        _beta2 = beta2;
+        _epsilon = epsilon;
+        _momentum = parameters.Select(p => new float[p.Data.Length]).ToList();
+        _variance = parameters.Select(p => new float[p.Data.Length]).ToList();
+    }
+
+    public void MultiplyLearningRate(float factor) => _learningRate *= factor;
+
+    public void ResetMoments()
+    {
+        foreach (var m in _momentum) Array.Clear(m, 0, m.Length);
+        foreach (var v in _variance) Array.Clear(v, 0, v.Length);
+        _step = 0;
+    }
+
+    public void Step()
+    {
+        double sumSquares = 0.0;
+        foreach (var p in _parameters)
+            for (int i = 0; i < p.Grad.Length; i++)
+                sumSquares += (double)p.Grad[i] * p.Grad[i];
+
+        float norm = (float)Math.Sqrt(sumSquares);
+        LastGradientNorm = norm;
+
+        if (!float.IsFinite(norm))
+        {
+            foreach (var p in _parameters) p.ZeroGradient();
+            return;
+        }
+
+        float scale = norm > _clipNorm ? _clipNorm / norm : 1f;
+
+        _step++;
+        float biasCorrection1 = 1f - MathF.Pow(_beta1, _step);
+        float biasCorrection2 = 1f - MathF.Pow(_beta2, _step);
+
+        for (int p = 0; p < _parameters.Count; p++)
+        {
+            var tensor = _parameters[p];
+            var m = _momentum[p];
+            var v = _variance[p];
+
+            for (int i = 0; i < tensor.Data.Length; i++)
+            {
+                float g = tensor.Grad[i] * scale;
+                m[i] = _beta1 * m[i] + (1f - _beta1) * g;
+                v[i] = _beta2 * v[i] + (1f - _beta2) * g * g;
+
+                float mHat = m[i] / biasCorrection1;
+                float vHat = v[i] / biasCorrection2;
+                tensor.Data[i] -= _learningRate * mHat / (MathF.Sqrt(vHat) + _epsilon);
+            }
+
+            tensor.ZeroGradient();
+        }
+    }
+}
+
+public sealed class SolverTrainer
+{
+    private readonly BellmanOperatorApproximator _network;
+    private readonly SoftBellmanBackup _reference;
+    private readonly AdamOptimizer _optimizer;
+    private float[]? _bestSnapshot;
+
+    public float BestValidationMse { get; private set; } = float.PositiveInfinity;
+    public int BestEpoch { get; private set; } = -1;
+    public int RecoveryCount { get; private set; }
+
+    public SolverTrainer(BellmanOperatorApproximator network, float tau, float learningRate, float clipNorm = 1f)
+    {
+        _network = network;
+        _reference = new SoftBellmanBackup(tau);
+        _optimizer = new AdamOptimizer(network.AllParameters, learningRate, clipNorm);
+    }
+
+    public float TrainEpoch(MinimaxProblem problem, int horizon)
+    {
+        var costsTensor = BuildCostTensor(problem);
+        var terminalTensor = BuildValueTensor(problem.TerminalCosts);
+        var target = BuildValueTensor(_reference.Rollout(problem, horizon));
+
+        var prediction = _network.Rollout(costsTensor, terminalTensor, horizon);
+        var loss = Autograd.Mean(Autograd.Square(Autograd.Subtract(prediction, target)));
+
+        Autograd.Backward(loss);
+        _optimizer.Step();
+
+        return loss.Data[0];
+    }
+
+    public float TrainEpoch(IReadOnlyList<MinimaxProblem> problems, int horizon)
+    {
+        float total = 0f;
+        foreach (var problem in problems)
+            total += TrainEpoch(problem, horizon);
+        return total / problems.Count;
+    }
+
+    public float ValidateMse(MinimaxProblem problem, int horizon)
+    {
+        var targetValues = _reference.Rollout(problem, horizon);
+        var prediction = _network.Rollout(BuildCostTensor(problem), BuildValueTensor(problem.TerminalCosts), horizon);
+
+        float acc = 0f;
+        for (int i = 0; i < targetValues.Length; i++)
+        {
+            float d = prediction[i, 0] - targetValues[i];
+            acc += d * d;
+        }
+        return acc / targetValues.Length;
+    }
+
+    public float EvaluateMse(IReadOnlyList<MinimaxProblem> problems, int horizon)
+    {
+        float total = 0f;
+        foreach (var problem in problems)
+            total += ValidateMse(problem, horizon);
+        return total / problems.Count;
+    }
+
+    public void ConsiderBest(int epoch, float validationMse)
+    {
+        if (!float.IsFinite(validationMse) || validationMse >= BestValidationMse) return;
+        BestValidationMse = validationMse;
+        BestEpoch = epoch;
+        _bestSnapshot = Snapshot();
+    }
+
+    public void Recover()
+    {
+        RecoveryCount++;
+        RestoreBest();
+        _optimizer.ResetMoments();
+        _optimizer.MultiplyLearningRate(0.5f);
+    }
+
+    public void RestoreBest()
+    {
+        if (_bestSnapshot == null) return;
+        int offset = 0;
+        foreach (var p in _network.AllParameters)
+        {
+            Array.Copy(_bestSnapshot, offset, p.Data, 0, p.Data.Length);
+            offset += p.Data.Length;
+            p.ZeroGradient();
+        }
+    }
+
+    private float[] Snapshot()
+    {
+        int total = _network.AllParameters.Sum(p => p.Data.Length);
+        var buffer = new float[total];
+        int offset = 0;
+        foreach (var p in _network.AllParameters)
+        {
+            Array.Copy(p.Data, 0, buffer, offset, p.Data.Length);
+            offset += p.Data.Length;
+        }
+        return buffer;
+    }
+
+    public float[] Predict(MinimaxProblem problem, int horizon)
+    {
+        var prediction = _network.Rollout(BuildCostTensor(problem), BuildValueTensor(problem.TerminalCosts), horizon);
+        var result = new float[problem.StateCount];
+        for (int i = 0; i < result.Length; i++) result[i] = prediction[i, 0];
+        return result;
+    }
+
+    public static Tensor BuildCostTensor(MinimaxProblem problem)
+    {
+        int width = problem.ActionCount * problem.StateCount;
+        var data = new float[problem.StateCount * width];
+        for (int s = 0; s < problem.StateCount; s++)
+            for (int a = 0; a < problem.ActionCount; a++)
+                for (int sn = 0; sn < problem.StateCount; sn++)
+                    data[s * width + a * problem.StateCount + sn] = problem.TransitionCosts[s, a, sn];
+        return new Tensor(problem.StateCount, width, data);
+    }
+
+    public static Tensor BuildValueTensor(float[] values)
+    {
+        var data = new float[values.Length];
+        Array.Copy(values, data, values.Length);
+        return new Tensor(values.Length, 1, data);
+    }
+}
+
+public sealed record GradientCheckResult(float[] Analytical, float[] Numerical, float MaxRelativeError);
+
+public sealed class GradientValidator
+{
+    public static GradientCheckResult Compare(MinimaxProblem problem, float tau, float[] nextValues, float epsilon = 1e-4f)
+    {
+        int n = problem.StateCount;
+        var flat = new float[n * n];
+        for (int s = 0; s < n; s++)
+            for (int sn = 0; sn < n; sn++)
+                flat[s * n + sn] = problem.TransitionCosts[s, 0, sn];
+
+        var costsTensor = new Tensor(n, n, flat);
+        var valuesTensor = new Tensor(1, n, (float[])nextValues.Clone(), true);
+        var lse = Autograd.LogSumExpRows(Autograd.AddBroadcast(costsTensor, valuesTensor), tau);
+        Autograd.Backward(Autograd.Sum(lse));
+
+        var analytical = (float[])valuesTensor.Grad.Clone();
+
+        var numerical = new float[n];
+        for (int i = 0; i < n; i++)
+        {
+            var saved = nextValues[i];
+            nextValues[i] = saved + epsilon;
+            float fPlus = ComputeLseRows(problem, nextValues, tau).Sum();
+            nextValues[i] = saved - epsilon;
+            float fMinus = ComputeLseRows(problem, nextValues, tau).Sum();
+            nextValues[i] = saved;
+            numerical[i] = (fPlus - fMinus) / (2f * epsilon);
+        }
+
+        float maxRel = 0f;
+        for (int i = 0; i < n; i++)
+        {
+            float diff = MathF.Abs(analytical[i] - numerical[i]);
+            float scale = MathF.Max(MathF.Abs(analytical[i]) + MathF.Abs(numerical[i]), 1e-8f);
+            maxRel = MathF.Max(maxRel, diff / scale);
+        }
+        return new GradientCheckResult(analytical, numerical, maxRel);
+    }
+
+    private static float[] ComputeLseRows(MinimaxProblem problem, float[] nextValues, float tau)
+    {
+        var values = new float[problem.StateCount];
+        for (int s = 0; s < problem.StateCount; s++)
+        {
+            var args = new float[problem.StateCount];
+            for (int sn = 0; sn < problem.StateCount; sn++)
+                args[sn] = problem.TransitionCosts[s, 0, sn] + nextValues[sn];
+            values[s] = LogSumExpRegularizer.Evaluate(args, tau);
+        }
+        return values;
+    }
+}
+
+public sealed record EquivalenceResult(float[] RetrievalWeights, float[] SoftDpGradient, float MaxDiscrepancy);
+
+public sealed class HopfieldSoftDpEquivalence
+{
+    public static EquivalenceResult Verify(MinimaxProblem problem, float[] nextValues, float tau)
+    {
+        int n = problem.StateCount;
+        var u = new float[n];
+        for (int sn = 0; sn < n; sn++) u[sn] = problem.TransitionCosts[0, 0, sn] + nextValues[sn];
+
+        var uTensor = new Tensor(1, n, (float[])u.Clone(), true);
+        var lse = Autograd.LogSumExpRows(uTensor, tau);
+        Autograd.Backward(Autograd.Sum(lse));
+        var grad = (float[])uTensor.Grad.Clone();
+
+        var attention = Autograd.SoftmaxRows(Autograd.Scale(new Tensor(1, n, (float[])u.Clone()), 1f / tau));
+        var retrieval = new float[n];
+        for (int j = 0; j < n; j++) retrieval[j] = attention[0, j];
+
+        float maxDiff = 0f;
+        for (int j = 0; j < n; j++)
+            maxDiff = MathF.Max(maxDiff, MathF.Abs(grad[j] - retrieval[j]));
+
+        return new EquivalenceResult(retrieval, grad, maxDiff);
+    }
+}
+
+public sealed class RegularizationConvergenceStudy
+{
+    public static float[] MeasureDeviation(MinimaxProblem problem, int horizon, float[] taus)
+    {
+        var classic = new ClassicBellmanBackup();
+        var classicValues = classic.Rollout(problem, horizon);
+        var deviations = new float[taus.Length];
+
+        for (int i = 0; i < taus.Length; i++)
+        {
+            var soft = new SoftBellmanBackup(taus[i]);
+            var softValues = soft.Rollout(problem, horizon);
+            float acc = 0f;
+            for (int s = 0; s < classicValues.Length; s++)
+            {
+                float d = softValues[s] - classicValues[s];
+                acc += d * d;
+            }
+            deviations[i] = MathF.Sqrt(acc / classicValues.Length);
+        }
+
+        return deviations;
+    }
+}
+
+public sealed class ResultReport
+{
+    private readonly StringBuilder _text = new();
+    private readonly string _filePath;
+
+    public ResultReport(string filePath) => _filePath = filePath;
+
+    public void Write(string line = "")
+    {
+        Console.WriteLine(line);
+        _text.AppendLine(line);
+    }
+
+    public void Save() => File.WriteAllText(_filePath, _text.ToString(), new UTF8Encoding(false));
+}
+
+public static class CsvExporter
+{
+    public static string Num(float value) => value.ToString("F6", CultureInfo.CurrentCulture);
+
+    public static void Write(string path, string header, IEnumerable<string[]> rows)
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine(header);
+        foreach (var row in rows)
+            sb.AppendLine(string.Join(';', row));
+        File.WriteAllText(path, sb.ToString(), new UTF8Encoding(false));
+    }
+}
+
+public static class SvgChart
+{
+    private const int Width = 900;
+    private const int Height = 500;
+    private const int Left = 90;
+    private const int Right = 860;
+    private const int Top = 70;
+    private const int Bottom = 420;
+
+    private static string N(float v) => v.ToString("0.####", CultureInfo.InvariantCulture);
+
+    private static string Tick(float v) =>
+        (MathF.Abs(v) < 0.01f && v != 0f ? v.ToString("0.#E+0", CultureInfo.InvariantCulture) : v.ToString("0.###", CultureInfo.InvariantCulture));
+
+    private static string ValueLabel(float v) =>
+        (MathF.Abs(v) < 0.001f && v != 0f ? v.ToString("0.##E+0", CultureInfo.InvariantCulture) : v.ToString("0.####", CultureInfo.InvariantCulture));
+
+    private static float Safe(float v) => float.IsFinite(v) ? v : 0f;
+
+    private static string Header(string title)
+    {
+        var sb = new StringBuilder();
+        sb.Append($"<svg xmlns='http://www.w3.org/2000/svg' width='{Width}' height='{Height}' font-family='Segoe UI, Arial, sans-serif'>");
+        sb.Append($"<rect width='{Width}' height='{Height}' fill='white'/>");
+        sb.Append($"<text x='{Width / 2}' y='34' font-size='19' font-weight='600' text-anchor='middle' fill='#111'>{title}</text>");
+        return sb.ToString();
+    }
+
+    private static string Frame(string yLabel)
+    {
+        var sb = new StringBuilder();
+        sb.Append($"<line x1='{Left}' y1='{Top}' x2='{Left}' y2='{Bottom}' stroke='#374151' stroke-width='1.5'/>");
+        sb.Append($"<line x1='{Left}' y1='{Bottom}' x2='{Right}' y2='{Bottom}' stroke='#374151' stroke-width='1.5'/>");
+        sb.Append($"<text x='24' y='{(Top + Bottom) / 2}' font-size='14' fill='#111' transform='rotate(-90 24 {(Top + Bottom) / 2})' text-anchor='middle'>{yLabel}</text>");
+        return sb.ToString();
+    }
+
+    private static void XTicks(StringBuilder sb, string[]? labels, int count)
+    {
+        if (labels == null) return;
+        int stride = Math.Max(1, count / 10);
+        for (int i = 0; i < count; i++)
+        {
+            if (count > 12 && i % stride != 0 && i != count - 1) continue;
+            float x = Left + (Right - Left) * (count == 1 ? 0.5f : (float)i / (count - 1));
+            sb.Append($"<text x='{N(x)}' y='{Bottom + 20}' font-size='12' text-anchor='middle' fill='#374151'>{labels[i]}</text>");
+        }
+    }
+
+    public static void Line(string path, string title, string[] xTicks, float[] y, string yLabel, string xLabel, string color)
+    {
+        float maxY = MathF.Max(y.Max() * 1.15f, 1e-6f);
+        var sb = new StringBuilder(Header(title));
+
+        for (int i = 0; i <= 5; i++)
+        {
+            float value = maxY * i / 5f;
+            float gy = Bottom - (Bottom - Top) * i / 5f;
+            sb.Append($"<line x1='{Left}' y1='{N(gy)}' x2='{Right}' y2='{N(gy)}' stroke='#e5e7eb' stroke-width='1'/>");
+            sb.Append($"<text x='{Left - 10}' y='{N(gy + 4)}' font-size='12' text-anchor='end' fill='#374151'>{Tick(value)}</text>");
+        }
+        sb.Append(Frame(yLabel));
+
+        int count = y.Length;
+        var points = new List<string>();
+        for (int i = 0; i < count; i++)
+        {
+            float x = Left + (Right - Left) * (count == 1 ? 0.5f : (float)i / (count - 1));
+            float py = Bottom - (Bottom - Top) * (y[i] / maxY);
+            points.Add($"{N(x)},{N(py)}");
+        }
+        sb.Append($"<polyline points='{string.Join(" ", points)}' fill='none' stroke='{color}' stroke-width='2.5'/>");
+
+        if (count <= 12)
+            for (int i = 0; i < count; i++)
+            {
+                float x = Left + (Right - Left) * (count == 1 ? 0.5f : (float)i / (count - 1));
+                float py = Bottom - (Bottom - Top) * (y[i] / maxY);
+                sb.Append($"<circle cx='{N(x)}' cy='{N(py)}' r='4' fill='{color}'/>");
+            }
+
+        XTicks(sb, xTicks, count);
+        sb.Append($"<text x='{(Left + Right) / 2}' y='{Bottom + 48}' font-size='14' text-anchor='middle' fill='#111'>{xLabel}</text>");
+        sb.Append("</svg>");
+        File.WriteAllText(path, sb.ToString(), new UTF8Encoding(false));
+    }
+
+    public static void LineLog(string path, string title, string[] xTicks, float[] y, string yLabel, string xLabel, string color)
+    {
+        const float floor = 1e-7f;
+        var logs = y.Select(v => MathF.Log10(MathF.Max(Safe(v), floor))).ToArray();
+        int lo = (int)MathF.Floor(logs.Min());
+        int hi = (int)MathF.Ceiling(logs.Max());
+        if (hi <= lo) hi = lo + 1;
+
+        var sb = new StringBuilder(Header(title));
+
+        for (int d = lo; d <= hi; d++)
+        {
+            float t = (d - lo) / (float)(hi - lo);
+            float gy = Bottom - (Bottom - Top) * t;
+            sb.Append($"<line x1='{Left}' y1='{N(gy)}' x2='{Right}' y2='{N(gy)}' stroke='#e5e7eb' stroke-width='1'/>");
+            sb.Append($"<text x='{Left - 10}' y='{N(gy + 4)}' font-size='12' text-anchor='end' fill='#374151'>{Tick(MathF.Pow(10f, d))}</text>");
+        }
+        sb.Append(Frame(yLabel + " (лог. шкала)"));
+
+        int count = logs.Length;
+        var points = new List<string>();
+        for (int i = 0; i < count; i++)
+        {
+            float x = Left + (Right - Left) * (count == 1 ? 0.5f : (float)i / (count - 1));
+            float t = (logs[i] - lo) / (hi - lo);
+            float py = Bottom - (Bottom - Top) * t;
+            points.Add($"{N(x)},{N(py)}");
+        }
+        sb.Append($"<polyline points='{string.Join(" ", points)}' fill='none' stroke='{color}' stroke-width='2.5'/>");
+        XTicks(sb, xTicks, count);
+        sb.Append($"<text x='{(Left + Right) / 2}' y='{Bottom + 48}' font-size='14' text-anchor='middle' fill='#111'>{xLabel}</text>");
+        sb.Append("</svg>");
+        File.WriteAllText(path, sb.ToString(), new UTF8Encoding(false));
+    }
+
+    public static void GroupedBars(string path, string title, string[] categories, float[] seriesA, float[] seriesB, string labelA, string labelB, string colorA, string colorB, string yLabel)
+    {
+        var a = seriesA.Select(Safe).ToArray();
+        var b = seriesB.Select(Safe).ToArray();
+
+        float upper = MathF.Max(MathF.Max(a.Max(), b.Max()), 0f);
+        float lower = MathF.Min(MathF.Min(a.Min(), b.Min()), 0f);
+        float pad = MathF.Max((upper - lower) * 0.18f, 1e-6f);
+        upper += pad;
+        lower -= pad;
+        float span = upper - lower;
+
+        float Map(float v) => Bottom - (Bottom - Top) * ((v - lower) / span);
+        float zeroY = Map(0f);
+
+        var sb = new StringBuilder(Header(title));
+
+        for (int i = 0; i <= 5; i++)
+        {
+            float value = lower + span * i / 5f;
+            float gy = Bottom - (Bottom - Top) * i / 5f;
+            sb.Append($"<line x1='{Left}' y1='{N(gy)}' x2='{Right}' y2='{N(gy)}' stroke='#e5e7eb' stroke-width='1'/>");
+            sb.Append($"<text x='{Left - 10}' y='{N(gy + 4)}' font-size='12' text-anchor='end' fill='#374151'>{Tick(value)}</text>");
+        }
+        sb.Append(Frame(yLabel));
+
+        if (lower < 0f)
+            sb.Append($"<line x1='{Left}' y1='{N(zeroY)}' x2='{Right}' y2='{N(zeroY)}' stroke='#374151' stroke-width='1.5'/>");
+
+        int count = categories.Length;
+        float slot = (Right - Left) / count;
+        float barWidth = slot * 0.32f;
+
+        for (int i = 0; i < count; i++)
+        {
+            float center = Left + slot * (i + 0.5f);
+            float xA = center - barWidth - 2;
+            float xB = center + 2;
+            float yA = Map(a[i]);
+            float yB = Map(b[i]);
+
+            sb.Append($"<rect x='{N(xA)}' y='{N(MathF.Min(yA, zeroY))}' width='{N(barWidth)}' height='{N(MathF.Abs(zeroY - yA))}' fill='{colorA}'/>");
+            sb.Append($"<rect x='{N(xB)}' y='{N(MathF.Min(yB, zeroY))}' width='{N(barWidth)}' height='{N(MathF.Abs(zeroY - yB))}' fill='{colorB}'/>");
+
+            float labelAy = a[i] >= 0f ? yA - 6 : yA + 13;
+            float labelBy = b[i] >= 0f ? yB - 18 : yB + 25;
+            sb.Append($"<text x='{N(xA + barWidth / 2)}' y='{N(labelAy)}' font-size='10' text-anchor='middle' fill='{colorA}'>{ValueLabel(a[i])}</text>");
+            sb.Append($"<text x='{N(xB + barWidth / 2)}' y='{N(labelBy)}' font-size='10' text-anchor='middle' fill='{colorB}'>{ValueLabel(b[i])}</text>");
+            sb.Append($"<text x='{N(center)}' y='{Bottom + 20}' font-size='12' text-anchor='middle' fill='#374151'>{categories[i]}</text>");
+        }
+
+        sb.Append($"<rect x='{Right - 250}' y='{Top - 32}' width='14' height='14' fill='{colorA}'/>");
+        sb.Append($"<text x='{Right - 230}' y='{Top - 20}' font-size='13' fill='#111'>{labelA}</text>");
+        sb.Append($"<rect x='{Right - 120}' y='{Top - 32}' width='14' height='14' fill='{colorB}'/>");
+        sb.Append($"<text x='{Right - 100}' y='{Top - 20}' font-size='13' fill='#111'>{labelB}</text>");
+        sb.Append("</svg>");
+        File.WriteAllText(path, sb.ToString(), new UTF8Encoding(false));
+    }
+}
+
+public static class Program
+{
+    public static void Main()
+    {
+        Console.OutputEncoding = Encoding.UTF8;
+
+        int states = 4;
+        int actions = 2;
+        int horizon = 3;
+        int epochs = 300;
+        float learningRate = 0.005f;
+        float tau = 0.4f;
+        int seed = 7;
+        int trainCount = 8;
+        int validationCount = 4;
+
+        var rng = new Random(seed);
+        var factory = new AcademicRiskProblemFactory();
+
+        Directory.CreateDirectory("plots");
+        Directory.CreateDirectory("reports");
+        var report = new ResultReport("reports/report.txt");
+
+        report.Write("ОТЧЁТ: минимаксное дискретное ДП, Soft DP, Soft Hopfield, трансформер");
+        report.Write(new string('=', 78));
+        report.Write($"Состояний: {states}   Действий: {actions}   Горизонт: {horizon}   tau: {tau}");
+        report.Write($"Обучающих задач: {trainCount}   Валидационных задач: {validationCount}   Эпох: {epochs}");
+        report.Write($"Скорость обучения: {learningRate}   Обрезка градиента по норме: 1.0");
+        report.Write("Сеть: 2 блока, 2 головы, размер головы 8, скрытый слой 32");
+        report.Write();
+
+        var probe = factory.Generate(states, actions, rng);
+        var nextValues = new float[states];
+        for (int i = 0; i < states; i++) nextValues[i] = (float)rng.NextDouble();
+
+        var gradient = GradientValidator.Compare(probe, tau, nextValues);
+        var equivalence = HopfieldSoftDpEquivalence.Verify(probe, nextValues, tau);
+        var taus = new[] { 1f, 0.5f, 0.2f, 0.1f, 0.05f, 0.01f };
+        var deviations = RegularizationConvergenceStudy.MeasureDeviation(probe, horizon, taus);
+
+        var trainProblems = new List<MinimaxProblem>();
+        for (int i = 0; i < trainCount; i++) trainProblems.Add(factory.Generate(states, actions, rng));
+
+        var validationProblems = new List<MinimaxProblem>();
+        for (int i = 0; i < validationCount; i++) validationProblems.Add(factory.Generate(states, actions, rng));
+
+        var network = new BellmanOperatorApproximator(states, actions, blockCount: 2, headDimension: 8, headCount: 2, hiddenDimension: 32, rng);
+        var trainer = new SolverTrainer(network, tau, learningRate, clipNorm: 1f);
+
+        var lossHistory = new List<float>();
+        var valHistory = new List<float>();
+        for (int epoch = 0; epoch < epochs; epoch++)
+        {
+            float loss = trainer.TrainEpoch(trainProblems, horizon);
+            float val = trainer.EvaluateMse(validationProblems, horizon);
+
+            bool diverged = !float.IsFinite(loss) || !float.IsFinite(val)
+                || (float.IsFinite(trainer.BestValidationMse) && val > MathF.Max(trainer.BestValidationMse * 20f, 1f));
+
+            if (diverged) trainer.Recover();
+            else trainer.ConsiderBest(epoch, val);
+
+            lossHistory.Add(loss);
+            valHistory.Add(val);
+        }
+
+        trainer.RestoreBest();
+
+        var referenceBackup = new SoftBellmanBackup(tau);
+        var holdout = validationProblems[0];
+        var reference = referenceBackup.Rollout(holdout, horizon);
+        var predicted = trainer.Predict(holdout, horizon);
+        var absoluteErrors = new float[states];
+        for (int i = 0; i < states; i++) absoluteErrors[i] = MathF.Abs(reference[i] - predicted[i]);
+        float holdoutMae = absoluteErrors.Average();
+        float validationMse = trainer.EvaluateMse(validationProblems, horizon);
+
+        report.Write("1. ПРОВЕРКА ДИФФЕРЕНЦИРУЕМОСТИ ОПЕРАТОРА БЕЛЛМАНА");
+        report.Write(new string('-', 78));
+        report.Write($"{"Состояние",-12}{"Аналитический",16}{"Численный",16}{"Отн. ошибка",16}");
+        var gradientRows = new List<string[]>();
+        for (int i = 0; i < states; i++)
+        {
+            float diff = MathF.Abs(gradient.Analytical[i] - gradient.Numerical[i]);
+            float scale = MathF.Max(MathF.Abs(gradient.Analytical[i]) + MathF.Abs(gradient.Numerical[i]), 1e-8f);
+            report.Write($"{"s" + i,-12}{gradient.Analytical[i],16:F6}{gradient.Numerical[i],16:F6}{diff / scale,16:E2}");
+            gradientRows.Add(new[] { "s" + i, CsvExporter.Num(gradient.Analytical[i]), CsvExporter.Num(gradient.Numerical[i]) });
+        }
+        report.Write($"Контроль: сумма аналитических = {gradient.Analytical.Sum():F6}, сумма численных = {gradient.Numerical.Sum():F6}, ожидается {states}");
+        report.Write($"Максимальное относительное расхождение: {gradient.MaxRelativeError:E2}");
+        report.Write();
+        CsvExporter.Write("reports/gradient_check.csv", "state;analytical;numerical", gradientRows);
+
+        report.Write("2. ТОЖДЕСТВО SOFT HOPFIELD И SOFT DP");
+        report.Write(new string('-', 78));
+        report.Write($"{"Состояние",-12}{"Поиск Хопфилда",20}{"Градиент LSE",16}{"Разница",14}");
+        var equivalenceRows = new List<string[]>();
+        for (int i = 0; i < states; i++)
+        {
+            float diff = MathF.Abs(equivalence.RetrievalWeights[i] - equivalence.SoftDpGradient[i]);
+            report.Write($"{"s" + i,-12}{equivalence.RetrievalWeights[i],20:F6}{equivalence.SoftDpGradient[i],16:F6}{diff,14:E2}");
+            equivalenceRows.Add(new[] { "s" + i, CsvExporter.Num(equivalence.RetrievalWeights[i]), CsvExporter.Num(equivalence.SoftDpGradient[i]) });
+        }
+        report.Write($"Контроль: сумма весов retrieval = {equivalence.RetrievalWeights.Sum():F6}, сумма градиентов = {equivalence.SoftDpGradient.Sum():F6}, ожидается 1");
+        report.Write($"Максимальное расхождение: {equivalence.MaxDiscrepancy:E2}");
+        report.Write();
+        CsvExporter.Write("reports/hopfield_equivalence.csv", "state;hopfield_retrieval;soft_dp_gradient", equivalenceRows);
+
+        report.Write("3. СХОДИМОСТЬ LSE-РЕГУЛЯРИЗАЦИИ К МИНИМАКСУ");
+        report.Write(new string('-', 78));
+        report.Write($"{"tau",10}{"СКО от классического решения",34}");
+        var convergenceRows = new List<string[]>();
+        for (int i = 0; i < taus.Length; i++)
+        {
+            report.Write($"{taus[i],10:F3}{deviations[i],34:F6}");
+            convergenceRows.Add(new[] { taus[i].ToString("F3", CultureInfo.CurrentCulture), CsvExporter.Num(deviations[i]) });
+        }
+        bool monotone = true;
+        for (int i = 1; i < deviations.Length; i++)
+            if (deviations[i] > deviations[i - 1]) monotone = false;
+        report.Write($"Контроль монотонного убывания: {(monotone ? "выполнен" : "нарушен")}");
+        report.Write();
+        CsvExporter.Write("reports/convergence.csv", "tau;deviation_from_classic", convergenceRows);
+
+        report.Write("4. ОБУЧЕНИЕ: обучающая потеря и валидация на отложенных задачах");
+        report.Write(new string('-', 78));
+        report.Write($"{"Эпоха",8}{"Обучающая потеря",20}{"Валидационная MSE",22}{"Отношение",14}");
+        var trainingRows = new List<string[]>();
+        for (int epoch = 0; epoch < epochs; epoch++)
+        {
+            float ratio = valHistory[epoch] / MathF.Max(lossHistory[epoch], 1e-9f);
+            trainingRows.Add(new[] { epoch.ToString(), CsvExporter.Num(lossHistory[epoch]), CsvExporter.Num(valHistory[epoch]) });
+            if (epoch % 30 == 0 || epoch == epochs - 1)
+                report.Write($"{epoch,8}{lossHistory[epoch],20:F6}{valHistory[epoch],22:F6}{ratio,14:F2}");
+        }
+        report.Write($"Лучшая валидационная MSE: {trainer.BestValidationMse:F6} на эпохе {trainer.BestEpoch}");
+        report.Write($"Число откатов при расходимости: {trainer.RecoveryCount}");
+        report.Write($"Веса восстановлены из лучшей точки; итоговая валидационная MSE: {validationMse:F6}");
+        report.Write();
+        CsvExporter.Write("reports/training_history.csv", "epoch;train_loss;validation_mse", trainingRows);
+
+        report.Write("5. ПРОГНОЗ РИСКА НА ОТЛОЖЕННОЙ ЗАДАЧЕ");
+        report.Write(new string('-', 78));
+        report.Write($"{"Состояние",-12}{"Эталон Soft DP",18}{"Сеть",14}{"Абс. ошибка",16}");
+        var predictionRows = new List<string[]>();
+        for (int i = 0; i < states; i++)
+        {
+            report.Write($"{"s" + i,-12}{reference[i],18:F4}{predicted[i],14:F4}{absoluteErrors[i],16:F6}");
+            predictionRows.Add(new[] { "s" + i, CsvExporter.Num(reference[i]), CsvExporter.Num(predicted[i]), CsvExporter.Num(absoluteErrors[i]) });
+        }
+        bool signsValid = predicted.All(v => float.IsFinite(v) && v >= 0f);
+        report.Write($"Контроль знака и конечности предсказаний: {(signsValid ? "выполнен" : "нарушен")}");
+        report.Write($"MAE на отложенной задаче: {holdoutMae:F6}");
+        report.Write($"MSE по всем валидационным задачам: {validationMse:F6}");
+        report.Write();
+        CsvExporter.Write("reports/reference_vs_predicted.csv", "state;reference_soft_dp;network_prediction;absolute_error", predictionRows);
+
+        report.Save();
+
+        string[] tauTicks = taus.Select(t => t.ToString("0.##", CultureInfo.InvariantCulture)).ToArray();
+        SvgChart.Line("plots/plot1_convergence.svg", "Сходимость LSE-регуляризации к минимаксному ДП",
+            tauTicks, deviations, "СКО от классического решения", "температура tau", "#2563eb");
+
+        string[] stateCats = Enumerable.Range(0, states).Select(i => $"s{i}").ToArray();
+        SvgChart.GroupedBars("plots/plot2_gradient.svg", $"Градиенты Беллмана: макс. расхождение {gradient.MaxRelativeError:E2}",
+            stateCats, gradient.Analytical, gradient.Numerical, "аналитический", "численный", "#2563eb", "#ea580c", "градиент по V(s)");
+
+        string[] epochTicks = Enumerable.Range(0, epochs).Select(e => e.ToString()).ToArray();
+        SvgChart.LineLog("plots/plot3_training_loss.svg", $"Обучающая потеря ({trainCount} обучающих задач)",
+            epochTicks, lossHistory.ToArray(), "MSE", "эпоха", "#16a34a");
+
+        SvgChart.LineLog("plots/plot4_validation_mse.svg", $"Валидационная MSE ({validationCount} отложенных задач)",
+            epochTicks, valHistory.ToArray(), "MSE", "эпоха", "#7c3aed");
+
+        SvgChart.GroupedBars("plots/plot5_reference_vs_predicted.svg", $"Риск на отложенной задаче: MAE {holdoutMae:F4}",
+            stateCats, reference, predicted, "эталон Soft DP", "сеть", "#2563eb", "#dc2626", "риск");
+
+        SvgChart.GroupedBars("plots/plot6_hopfield_equivalence.svg", $"Тождество Хопфилд = градиент LSE: расхождение {equivalence.MaxDiscrepancy:E2}",
+            stateCats, equivalence.RetrievalWeights, equivalence.SoftDpGradient, "retrieval Хопфилда", "градиент LSE", "#0d9488", "#ea580c", "вес");
+
+        Console.WriteLine("Файлы результатов:");
+        Console.WriteLine("  " + Path.GetFullPath("reports/report.txt"));
+        foreach (var file in Directory.GetFiles("reports", "*.csv").OrderBy(f => f))
+            Console.WriteLine("  " + Path.GetFullPath(file));
+        foreach (var file in Directory.GetFiles("plots", "*.svg").OrderBy(f => f))
+            Console.WriteLine("  " + Path.GetFullPath(file));
+    }
+}
